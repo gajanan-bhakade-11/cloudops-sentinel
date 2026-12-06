@@ -1,0 +1,283 @@
+x-bounded-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - sentinel
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  booking-service:
+    build:
+      context: ./services/booking-service
+      target: runtime
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SERVICE_NAME: ${SERVICE_NAME:-booking-service}
+      SERVICE_VERSION: ${SERVICE_VERSION:-0.2.0}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      SIMULATION_ENABLED: ${SIMULATION_ENABLED:-true}
+    ports:
+      - "127.0.0.1:${BOOKING_SERVICE_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sentinel
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    logging: *bounded-logging
+
+  recovery-agent:
+    build:
+      context: ./services/recovery-agent
+      target: runtime
+    environment:
+      RECOVERY_AGENT_SERVICE_NAME: ${RECOVERY_AGENT_SERVICE_NAME:-recovery-agent}
+      RECOVERY_AGENT_VERSION: ${RECOVERY_AGENT_VERSION:-0.4.0}
+      RECOVERY_AGENT_ENVIRONMENT: ${RECOVERY_AGENT_ENVIRONMENT:-development}
+      RECOVERY_AGENT_TOKEN: ${RECOVERY_AGENT_TOKEN:?set RECOVERY_AGENT_TOKEN in .env}
+      RECOVERY_AGENT_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-cloudops-sentinel}
+      RECOVERY_AGENT_MAX_LOG_LINES: ${RECOVERY_AGENT_MAX_LOG_LINES:-50}
+      RECOVERY_AGENT_DOCKER_API_VERSION: ${RECOVERY_AGENT_DOCKER_API_VERSION:-1.41}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    expose:
+      - "8200"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - sentinel
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8200/health/ready', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    init: true
+    pids_limit: 128
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  incident-service:
+    build:
+      context: ./services/incident-service
+      target: runtime
+    environment:
+      INCIDENT_SERVICE_NAME: ${INCIDENT_SERVICE_NAME:-incident-service}
+      INCIDENT_SERVICE_VERSION: ${INCIDENT_SERVICE_VERSION:-0.5.0}
+      INCIDENT_ENVIRONMENT: ${INCIDENT_ENVIRONMENT:-development}
+      INCIDENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:?set ALERT_WEBHOOK_TOKEN in .env}
+      INCIDENT_DEFAULT_SEVERITY: ${INCIDENT_DEFAULT_SEVERITY:-warning}
+      BOOKING_SERVICE_URL: http://booking-service:8000
+      PROMETHEUS_URL: http://prometheus:9090
+      RECOVERY_AGENT_URL: http://recovery-agent:8200
+      RECOVERY_AGENT_TOKEN: ${RECOVERY_AGENT_TOKEN:?set RECOVERY_AGENT_TOKEN in .env}
+      DIAGNOSTIC_HTTP_TIMEOUT_SECONDS: ${DIAGNOSTIC_HTTP_TIMEOUT_SECONDS:-2}
+      DIAGNOSTIC_TCP_TIMEOUT_SECONDS: ${DIAGNOSTIC_TCP_TIMEOUT_SECONDS:-1}
+      RECOVERY_VERIFICATION_DELAY_SECONDS: ${RECOVERY_VERIFICATION_DELAY_SECONDS:-10}
+      AUTO_RECOVERY_ENABLED: ${AUTO_RECOVERY_ENABLED:-true}
+      BOOKING_SERVICE_AUTO_RECOVERY_ENABLED: ${BOOKING_SERVICE_AUTO_RECOVERY_ENABLED:-true}
+      RECOVERY_ALLOW_MEDIUM_CONFIDENCE: ${RECOVERY_ALLOW_MEDIUM_CONFIDENCE:-false}
+      RECOVERY_LOCK_TTL_SECONDS: ${RECOVERY_LOCK_TTL_SECONDS:-60}
+      RECOVERY_LOCK_WAIT_SECONDS: ${RECOVERY_LOCK_WAIT_SECONDS:-2}
+      RECOVERY_COOLDOWN_SECONDS: ${RECOVERY_COOLDOWN_SECONDS:-60}
+      RECOVERY_MAX_RETRIES: ${RECOVERY_MAX_RETRIES:-3}
+      RECOVERY_RETRY_BACKOFF_SECONDS: ${RECOVERY_RETRY_BACKOFF_SECONDS:-30}
+      RECOVERY_CIRCUIT_FAILURE_THRESHOLD: ${RECOVERY_CIRCUIT_FAILURE_THRESHOLD:-3}
+      RECOVERY_CIRCUIT_RESET_SECONDS: ${RECOVERY_CIRCUIT_RESET_SECONDS:-300}
+      RECOVERY_ORCHESTRATION_TIMEOUT_SECONDS: ${RECOVERY_ORCHESTRATION_TIMEOUT_SECONDS:-600}
+      NOTIFICATION_WEBHOOK_URL: ${NOTIFICATION_WEBHOOK_URL:-}
+      NOTIFICATIONS_ENABLED: ${NOTIFICATIONS_ENABLED:-true}
+      NOTIFICATION_WEBHOOK_TIMEOUT_SECONDS: ${NOTIFICATION_WEBHOOK_TIMEOUT_SECONDS:-2}
+      NOTIFICATION_WEBHOOK_MAX_ATTEMPTS: ${NOTIFICATION_WEBHOOK_MAX_ATTEMPTS:-1}
+      NOTIFICATION_EMAIL_RECIPIENT: ${NOTIFICATION_EMAIL_RECIPIENT:-travel-sre-local}
+      SYNTHETIC_BOOKING_VERIFICATION_ENABLED: ${SYNTHETIC_BOOKING_VERIFICATION_ENABLED:-false}
+      BOOKING_SIMULATION_ENABLED: ${SIMULATION_ENABLED:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${INCIDENT_SERVICE_PORT:-8100}:8100"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      recovery-agent:
+        condition: service_healthy
+    networks:
+      - sentinel
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8100/health/ready', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    logging: *bounded-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.32.1@sha256:51a825c2a40acc3e338fdd00d622e01ec090f72be2b3ea46be0839cd47a4d286
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf '%s' "$${ALERT_WEBHOOK_TOKEN}" > /tmp/alert_webhook_token
+        exec /bin/alertmanager \
+          --config.file=/etc/alertmanager/alertmanager.yml \
+          --storage.path=/alertmanager \
+          --cluster.listen-address=
+    environment:
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:?set ALERT_WEBHOOK_TOKEN in .env}
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      - ./observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    depends_on:
+      incident-service:
+        condition: service_healthy
+      recovery-agent:
+        condition: service_healthy
+    networks:
+      - sentinel
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "--quiet", "http://localhost:9093/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  prometheus:
+    image: prom/prometheus:v3.11.3@sha256:e4254400b85610324913f0dc4acf92603d9984e7519414c5a12811aa6146acc3
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      booking-service:
+        condition: service_healthy
+      incident-service:
+        condition: service_healthy
+      alertmanager:
+        condition: service_healthy
+      recovery-agent:
+        condition: service_healthy
+    networks:
+      - sentinel
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "--quiet", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    logging: *bounded-logging
+
+  grafana:
+    image: grafana/grafana:13.0.2@sha256:5dad0df181cb644a14e13617b913b261a54f7d4fd4510721dba420929f35bea2
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin-local-only}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./observability/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - sentinel
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider --quiet http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+    logging: *bounded-logging
+
+volumes:
+  postgres_data:
+    name: cloudops_sentinel_postgres_data
+  prometheus_data:
+    name: cloudops_sentinel_prometheus_data
+  grafana_data:
+    name: cloudops_sentinel_grafana_data
+  alertmanager_data:
+    name: cloudops_sentinel_alertmanager_data
+
+networks:
+  sentinel:
+    name: cloudops_sentinel_network
